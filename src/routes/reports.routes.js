@@ -1239,28 +1239,107 @@ router.get('/reports/sales-profit',
         [startDate, endDate]
       );
 
-      // 2. Obtener Listado Detallado de Ventas
+      // 2. Obtener Listado Detallado de Ventas e Ingresos (incluyendo Abonos de Créditos y Apartados)
       const salesPromise = pool.query(
-        `SELECT 
-           v.id_venta,
-           v.id_pedido,
-           v.cliente_nombre,
-           v.created_at::text AS fecha,
-           COALESCE(p.origen, 'pos') AS origen,
-           v.total_pagado::float AS total_ingreso,
-           COALESCE(SUM(vi.cantidad * COALESCE(vp.costo, 0)), 0)::float AS total_costo,
-           (v.total_pagado - COALESCE(SUM(vi.cantidad * COALESCE(vp.costo, 0)), 0))::float AS ganancia,
-           p.moneda_pago,
-           p.monto_pago_real::float AS monto_pago_real
-         FROM public.venta v
-         JOIN public.venta_item vi ON vi.id_venta = v.id_venta
-         LEFT JOIN public.pedido p ON p.id_pedido = v.id_pedido
-         LEFT JOIN public.variante_producto vp ON vp.id_variante_producto = vi.id_variante_producto
-         WHERE v.estado = 'concretada'
-           AND v.created_at >= $1::timestamptz
-           AND v.created_at < ($2::timestamptz + INTERVAL '1 day')
-         GROUP BY v.id_venta, v.id_pedido, v.cliente_nombre, v.created_at, p.origen, v.total_pagado, p.moneda_pago, p.monto_pago_real
-         ORDER BY v.created_at DESC`,
+        `WITH income_txs AS (
+           SELECT 
+             t.id_transaccion,
+             t.monto_usd::float AS ingreso,
+             t.concepto,
+             t.created_at,
+             t.id_pedido,
+             COALESCE(
+               (SUBSTRING(t.concepto FROM 'venta #([0-9]+)')::int),
+               (SUBSTRING(t.concepto FROM '#([0-9]+)')::int)
+             ) AS extracted_id_venta
+           FROM public.transaccion_caja t
+           WHERE t.tipo = 'ingreso'
+             AND COALESCE(t.anulado, false) = false
+             AND COALESCE(t.es_transferencia, false) = false
+             AND t.created_at >= $1::timestamptz
+             AND t.created_at < ($2::timestamptz + INTERVAL '1 day')
+         ),
+         txs_with_sale AS (
+           SELECT 
+             it.id_transaccion,
+             it.ingreso,
+             it.concepto,
+             it.created_at,
+             v.id_venta,
+             v.id_pedido,
+             v.cliente_nombre,
+             v.created_at AS fecha_venta,
+             COALESCE(v.tipo_venta, 'contado') AS tipo_venta,
+             COALESCE(p.origen, 'pos') AS pedido_origen,
+             p.moneda_pago,
+             p.monto_pago_real
+           FROM income_txs it
+           LEFT JOIN public.venta v ON v.id_venta = it.extracted_id_venta OR (it.id_pedido IS NOT NULL AND v.id_pedido = it.id_pedido)
+           LEFT JOIN public.pedido p ON p.id_pedido = COALESCE(v.id_pedido, it.id_pedido)
+         )
+         SELECT 
+           ts.id_transaccion,
+           ts.id_venta,
+           ts.id_pedido,
+           COALESCE(ts.cliente_nombre, 'Cliente General') AS cliente_nombre,
+           ts.created_at::text AS fecha,
+           CASE 
+             WHEN ts.concepto ILIKE '%abono%' AND ts.tipo_venta = 'credito' THEN 'Abono (Crédito)'
+             WHEN ts.concepto ILIKE '%abono%' AND ts.tipo_venta = 'apartado' THEN 'Abono (Apartado)'
+             WHEN ts.concepto ILIKE '%abono%' THEN 'Abono'
+             WHEN ts.tipo_venta = 'credito' THEN 'Abono (Crédito)'
+             WHEN ts.tipo_venta = 'apartado' THEN 'Abono (Apartado)'
+             ELSE UPPER(ts.pedido_origen)
+           END AS origen,
+           ts.ingreso::float AS total_ingreso,
+           CASE 
+             WHEN ts.tipo_venta = 'contado' OR ts.tipo_venta IS NULL THEN COALESCE((
+               SELECT SUM(vi.cantidad * COALESCE(vp.costo, 0))::float
+               FROM public.venta_item vi
+               LEFT JOIN public.variante_producto vp ON vp.id_variante_producto = vi.id_variante_producto
+               WHERE vi.id_venta = ts.id_venta
+             ), 0)
+             WHEN ts.tipo_venta IN ('credito', 'apartado') 
+                  AND ts.fecha_venta >= $1::timestamptz AND ts.fecha_venta < ($2::timestamptz + INTERVAL '1 day')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM public.transaccion_caja t2 
+                    WHERE (t2.id_pedido = ts.id_pedido OR t2.concepto ILIKE '%#' || ts.id_venta || '%')
+                      AND t2.created_at < ts.created_at AND t2.tipo = 'ingreso'
+                  )
+             THEN COALESCE((
+               SELECT SUM(vi.cantidad * COALESCE(vp.costo, 0))::float
+               FROM public.venta_item vi
+               LEFT JOIN public.variante_producto vp ON vp.id_variante_producto = vi.id_variante_producto
+               WHERE vi.id_venta = ts.id_venta
+             ), 0)
+             ELSE 0.0::float
+           END AS total_costo,
+           (ts.ingreso - CASE 
+             WHEN ts.tipo_venta = 'contado' OR ts.tipo_venta IS NULL THEN COALESCE((
+               SELECT SUM(vi.cantidad * COALESCE(vp.costo, 0))::float
+               FROM public.venta_item vi
+               LEFT JOIN public.variante_producto vp ON vp.id_variante_producto = vi.id_variante_producto
+               WHERE vi.id_venta = ts.id_venta
+             ), 0)
+             WHEN ts.tipo_venta IN ('credito', 'apartado') 
+                  AND ts.fecha_venta >= $1::timestamptz AND ts.fecha_venta < ($2::timestamptz + INTERVAL '1 day')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM public.transaccion_caja t2 
+                    WHERE (t2.id_pedido = ts.id_pedido OR t2.concepto ILIKE '%#' || ts.id_venta || '%')
+                      AND t2.created_at < ts.created_at AND t2.tipo = 'ingreso'
+                  )
+             THEN COALESCE((
+               SELECT SUM(vi.cantidad * COALESCE(vp.costo, 0))::float
+               FROM public.venta_item vi
+               LEFT JOIN public.variante_producto vp ON vp.id_variante_producto = vi.id_variante_producto
+               WHERE vi.id_venta = ts.id_venta
+             ), 0)
+             ELSE 0.0::float
+           END)::float AS ganancia,
+           ts.moneda_pago,
+           ts.monto_pago_real::float AS monto_pago_real
+         FROM txs_with_sale ts
+         ORDER BY ts.created_at DESC`,
         [startDate, endDate]
       );
 
