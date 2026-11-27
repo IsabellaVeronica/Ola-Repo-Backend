@@ -874,7 +874,7 @@ router.get('/ventas/:id', requireAuth, requireRole('admin', 'manager', 'vendedor
     );
     if (!head.length) return res.status(404).json({ message: 'Venta no encontrada' });
 
-    const { rows: items } = await pool.query(
+    let { rows: items } = await pool.query(
       `SELECT
          vi.id_venta_item,
          vi.id_variante_producto,
@@ -912,6 +912,27 @@ router.get('/ventas/:id', requireAuth, requireRole('admin', 'manager', 'vendedor
        ORDER BY vi.id_venta_item`,
       [idVenta]
     );
+
+    // Fallback: Si no existen items en venta_item pero la venta proviene de un pedido (id_pedido), buscar en pedido_item
+    if ((!items || items.length === 0) && head[0].id_pedido) {
+      const { rows: pedidoItems } = await pool.query(
+        `SELECT
+           pi.id_pedido_item AS id_venta_item,
+           pi.id_variante_producto,
+           pi.nombre_producto,
+           pi.sku,
+           pi.cantidad,
+           pi.precio_unitario::float AS precio_unitario,
+           pi.subtotal::float AS subtotal,
+           COALESCE(vp.costo, 0)::float AS costo_unitario
+         FROM public.pedido_item pi
+         LEFT JOIN public.variante_producto vp ON vp.id_variante_producto = pi.id_variante_producto
+         WHERE pi.id_pedido = $1
+         ORDER BY pi.id_pedido_item`,
+        [head[0].id_pedido]
+      );
+      items = pedidoItems;
+    }
 
     const { rows: pagos } = await pool.query(
       `SELECT t.id_transaccion, t.monto_usd, t.monto_real, t.tasa_cambio, t.concepto, c.nombre AS cuenta_nombre, c.moneda AS moneda_pago, t.created_at

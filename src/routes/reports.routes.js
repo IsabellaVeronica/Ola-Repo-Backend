@@ -1274,7 +1274,14 @@ router.get('/reports/sales-profit',
              p.moneda_pago,
              p.monto_pago_real
            FROM income_txs it
-           LEFT JOIN public.venta v ON v.id_venta = it.extracted_id_venta OR (it.id_pedido IS NOT NULL AND v.id_pedido = it.id_pedido)
+           LEFT JOIN LATERAL (
+              SELECT v2.*
+              FROM public.venta v2
+              WHERE v2.id_venta = it.extracted_id_venta
+                 OR (it.extracted_id_venta IS NULL AND it.id_pedido IS NOT NULL AND v2.id_pedido = it.id_pedido)
+              ORDER BY (v2.id_venta = it.extracted_id_venta) DESC, v2.id_venta DESC
+              LIMIT 1
+            ) v ON true
            LEFT JOIN public.pedido p ON p.id_pedido = COALESCE(v.id_pedido, it.id_pedido)
          )
          SELECT 
