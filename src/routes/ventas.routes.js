@@ -153,8 +153,10 @@ async function safeRegisterVentaAnulacionFinance(client, { venta, actorId }) {
     const { rows: txs } = await client.query(
       `SELECT id_cuenta, monto_usd::float AS monto_usd, tasa_cambio::float AS tasa_cambio, monto_real::float AS monto_real, concepto
        FROM public.transaccion_caja
-       WHERE concepto LIKE $1 AND tipo = 'ingreso'`,
-      [`%venta #${venta.id_venta}%`]
+       WHERE concepto ~ ('venta #' || $1 || '([^0-9]|$)')
+         AND tipo = 'ingreso'
+         AND COALESCE(anulado, false) = false`,
+      [String(venta.id_venta)]
     );
 
     let listTxs = txs;
@@ -938,9 +940,11 @@ router.get('/ventas/:id', requireAuth, requireRole('admin', 'manager', 'vendedor
       `SELECT t.id_transaccion, t.monto_usd, t.monto_real, t.tasa_cambio, t.concepto, c.nombre AS cuenta_nombre, c.moneda AS moneda_pago, t.created_at
        FROM public.transaccion_caja t
        JOIN public.cuenta c ON c.id_cuenta = t.id_cuenta
-       WHERE t.concepto ILIKE '%venta #' || $1 || ' -%' OR t.concepto ILIKE '%venta #' || $1
+       WHERE t.tipo = 'ingreso'
+         AND COALESCE(t.anulado, false) = false
+         AND t.concepto ~ ('venta #' || $1 || '([^0-9]|$)')
        ORDER BY t.created_at ASC`,
-      [idVenta]
+      [String(idVenta)]
     );
 
     res.json({ ...head[0], items, pagos });
